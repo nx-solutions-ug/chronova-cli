@@ -73,9 +73,9 @@ struct OsInfo {
 
 /// Gets operating system information
 fn get_os_info() -> OsInfo {
-    let os_name = System::name().unwrap_or_else(|| "unknown".to_string());
-    let os_version = System::os_version().unwrap_or_else(|| "unknown".to_string());
-    let kernel_version = System::kernel_version().unwrap_or_else(|| "unknown".to_string());
+    let os_name = System::name().unwrap_or_else(|_| "unknown".to_string());
+    let os_version = System::os_version().unwrap_or_else(|_| "unknown".to_string());
+    let kernel_version = System::kernel_version().unwrap_or_else(|_| "unknown".to_string());
 
     // For compatibility with Wakatime format, we need to format this appropriately
     let os = format!(
