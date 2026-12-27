@@ -45,24 +45,40 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Generate app token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ secrets.APP_CLIENT_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-
-      - name: Authenticate gh CLI
-        env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        # Writes ~/.config/gh/hosts.yml, which is what authenticates `gh` inside
-        # Claude's Bash tool as well — not just the steps in this workflow.
-        run: echo "$APP_TOKEN" | gh auth login --with-token
-
+      # Claude reads text that anybody can write here, so it only classifies: it gets no shell, no
+      # network and no GitHub login. The steps around it read the issue and write the result, with
+      # this job's own token, which cannot push, dispatch a workflow or open a pull request.
       - name: React to issue
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: gh api --method POST "/repos/${GH_REPO}/issues/${ISSUE_NUMBER}/reactions" -f content='eyes'
 
+      - name: Read the issue
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" > "$RUNNER_TEMP/issue.json"
+          priority_field=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}/issue-field-values" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            --jq '[.[] | .single_select_option.name // empty] | join(",")' 2>/dev/null || echo "")
+          if jq -e --arg priority "$priority_field" \
+            'any(.labels[]; .name == "accepted") or (.type != null and $priority != "")' \
+            "$RUNNER_TEMP/issue.json" > /dev/null; then
+            echo "Skipped issue #${ISSUE_NUMBER}: already has type + priority fields, or is accepted."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            jq -r '"# \(.title)\n\nOpened by \(.user.login)\n\n\(.body // "")"' "$RUNNER_TEMP/issue.json"
+            gh api --paginate "repos/${GH_REPO}/issues/${ISSUE_NUMBER}/comments?per_page=100" \
+              --jq '.[] | "\n## Comment by \(.user.login)\n\n\(.body // "")"'
+          } > triage-issue.md
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
       - name: Triage issue
+        if: steps.issue.outputs.skip != 'true'
         id: claude
         uses: anthropics/claude-code-action@v1
         env:
@@ -75,11 +91,11 @@ jobs:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: ${{ runner.environment == 'self-hosted' && '0' || '' }}
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ steps.app-token.outputs.token }}
+          github_token: ${{ github.token }}
           # On public repos issues are opened by users without write access, and
           # the action refuses to run for them by default — without this, triage
           # would silently never happen. Replace "*" with a comma-separated list
-          # of logins to tighten. Note the job holds only `issues: write`.
+          # of logins to tighten. Claude itself can only read the checkout, see --tools.
           allowed_non_write_users: "*"
           prompt: "/triage-issue ${{ github.event.issue.number || github.event.inputs.issue_number }}"
           # Model and effort pinned together — see "Run code review" in
@@ -87,7 +103,8 @@ jobs:
           claude_args: |
             --model claude-sonnet-5-5
             --effort high
-            --allowedTools "Bash,Read,Grep,Glob,WebFetch"
+            --tools "Read"
+            --json-schema '{"type":"object","properties":{"type":{"type":"string","enum":["bug","feature","enhancement","docs","chore"]},"priority":{"type":"string","enum":["critical","high","medium","low"]},"status":{"type":"string","enum":["needs-triage","needs-info"]}},"required":["type","priority","status"],"additionalProperties":false}'
 
       - name: Surface Claude's failure message
         # claude-code-action hides Claude's output unless show_full_output is
@@ -110,45 +127,69 @@ jobs:
             echo "::warning::Claude execution log contained no result message."
           fi
 
-      - name: Verify the issue was triaged
-        # Both review jobs verify their own output; this one must too. A run that
-        # finishes without touching the issue would otherwise be treated as a
-        # success and dispatch claude-fix-issue at an unclassified issue.
-        #
-        # `needs-triage` is deliberately not the signal: auto-manage.yml applies
-        # it to every opened issue, so it is already there before triage runs.
-        # A priority label (or a priority field value, or `accepted` — the two
-        # states the prompt's skip path recognises) only exists once triage has
-        # actually classified the issue.
-        #
-        # If this fails because `gh` is unauthenticated inside the action's
-        # subprocess isolation (which allowed_non_write_users turns on), set
-        # CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "0" in this job's env.
+      - name: Apply the triage result
+        if: steps.issue.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.claude.outputs.structured_output }}
         run: |
           set -euo pipefail
-          labels=$(gh issue view "$ISSUE_NUMBER" --json labels --jq '[.labels[].name] | join(",")')
-          priority_field=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}/issue-field-values" \
-            -H "X-GitHub-Api-Version: 2026-03-10" \
-            --jq '[.[] | .single_select_option.name // empty] | join(",")' 2>/dev/null || echo "")
-          echo "Labels: ${labels:-<none>} | Field values: ${priority_field:-<none>}"
-          if ! grep -qE '(^|,)(priority: (critical|high|medium|low)|accepted)(,|$)' <<<"$labels" \
-             && [ -z "$priority_field" ]; then
-            echo "::error::Issue #${ISSUE_NUMBER} has neither a priority label, a priority" \
-                 "field value, nor the accepted label after triage — the triage did not run" \
-                 "properly. Not dispatching claude-fix-issue."
-            exit 1
-          fi
+          type=$(jq -r '.type // ""' <<<"$RESULT")
+          priority=$(jq -r '.priority // ""' <<<"$RESULT")
+          status=$(jq -r '.status // ""' <<<"$RESULT")
+          # Only these values are ever written, whatever Claude returned. `accepted` is not among
+          # them: that label is a repository owner's approval and starts claude-fix-issue.
+          case "$type" in
+            bug) issue_type=Bug color=d73a4a about="Something isn't working" ;;
+            feature) issue_type=Feature color=a2eeef about="New feature or request" ;;
+            enhancement) issue_type=Task color=84b6eb about="Improvement to an existing feature" ;;
+            docs) issue_type=Task color=0075ca about="Improvements or additions to documentation" ;;
+            chore) issue_type=Task color=fef2c0 about="Maintenance, infra, or tooling" ;;
+            *) echo "::error::Triage returned no valid type."; exit 1 ;;
+          esac
+          case "$priority" in
+            critical) field=Urgent p_color=e11d48 p_about="Production down or security vulnerability" ;;
+            high) field=High p_color=fb923c p_about="Major impact, common workflow broken" ;;
+            medium) field=Medium p_color=fbbf24 p_about="Normal priority, workaround exists" ;;
+            low) field=Low p_color=22c55e p_about="Edge case or minor impact" ;;
+            *) echo "::error::Triage returned no valid priority."; exit 1 ;;
+          esac
+          case "$status" in
+            needs-triage) s_color=7c8f80 s_about="Awaiting initial classification" ;;
+            needs-info) s_color=d876e3 s_about="Needs more information from the reporter" ;;
+            *) echo "::error::Triage returned no valid status."; exit 1 ;;
+          esac
 
-      - name: Dispatch fix-issue workflow
-        # Only dispatch when triage actually succeeded and verified. Dispatching
-        # after a failed triage sends claude-fix-issue at an unclassified issue.
-        if: success()
-        run: |
-          # Both -f values stay quoted: unquoted client_payload[issue_number]
-          # is a glob pattern the shell may try to expand.
-          gh api "repos/${GH_REPO}/dispatches" \
-            -f event_type='issue-triaged' \
-            -f "client_payload[issue_number]=${ISSUE_NUMBER}"
+          # --force upserts, so a missing label is created and a real failure still surfaces.
+          gh label create "$type" --color "$color" --description "$about" --force
+          gh label create "priority: $priority" --color "$p_color" --description "$p_about" --force
+          gh label create "$status" --color "$s_color" --description "$s_about" --force
+          gh issue edit "$ISSUE_NUMBER" --add-label "$type,priority: $priority,$status"
+
+          # The labels above carry the result; the two fields repeat it.
+          gh api --silent -X PATCH "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" \
+            -H "X-GitHub-Api-Version: 2026-03-10" -f type="$issue_type" ||
+            echo "::warning::Could not set the issue type ${issue_type}."
+          jq -n --arg value "$field" '{issue_field_values: [{field_id: 37534002, value: $value}]}' |
+            gh api --silent -X PUT "repos/${GH_REPO}/issues/${ISSUE_NUMBER}/issue-field-values" \
+              -H "X-GitHub-Api-Version: 2026-03-10" --input - ||
+            echo "::warning::Could not set the priority field to ${field}."
+
+          if [ "$status" = needs-triage ]; then
+            gh issue comment "$ISSUE_NUMBER" --body-file - <<EOF
+          ## Triage Summary
+
+          Thanks for opening this issue. I have classified it.
+
+          **Type:** ${issue_type} (\`${type}\`)
+          **Priority:** ${field} (\`priority: ${priority}\`)
+
+          ### What happens next
+
+          A maintainer reviews this issue. Nothing is changed automatically: an automated fix starts only after a repository owner approves it by setting the \`accepted\` label.
+          EOF
+          fi
+          echo "Triaged issue #${ISSUE_NUMBER}: ${issue_type} + ${field} + ${status}."
 
   label-pr:
     name: Label PR

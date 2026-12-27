@@ -288,6 +288,12 @@ Tool permissions for those runs are declared centrally per job via
 `claude_args: --allowedTools ...` in the workflow — deliberately not in command
 frontmatter, so there is one place to look.
 
+Triage never starts a fix. `claude-fix-issue` starts when a repository owner
+(admin or maintain rights) sets the `accepted` label or starts it by hand; its
+`approval` job checks that account through the API and saves the issue text as
+approved, and the fix works on that copy only. Triage has no shell and no
+GitHub login: Claude returns a classification, and the job's steps apply it.
+
 `gh label create` exits 422 when the label already exists. Always pass
 `--force`: it upserts the label, updating colour and description in place,
 and unlike `|| true` it still surfaces a real failure such as a bad token,

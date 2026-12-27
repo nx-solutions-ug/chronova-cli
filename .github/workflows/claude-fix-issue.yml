@@ -1,12 +1,13 @@
 name: claude-fix-issue
 
 # Implements a triaged issue on a branch and opens a draft PR.
-# Dispatched by claude-ci's triage-issue job, or manually.
+# Starts only when a repository owner (admin or maintain rights) sets the `accepted` label on the
+# issue, or starts it by hand. Triage never starts it, and the approval job checks who did.
 # Prompt lives in .claude/commands/fix-issue.md.
 
 on:
-  repository_dispatch:
-    types: [issue-triaged]
+  issues:
+    types: [labeled]
   workflow_dispatch:
     inputs:
       issue_number:
@@ -15,10 +16,102 @@ on:
         type: number
 
 jobs:
+  # The approval. An issue is text that anybody can write, so nothing in it counts: what counts is
+  # who set the `accepted` label (or started this workflow by hand), and GitHub is asked about that
+  # account. This job runs no Claude and holds no secret, and every error stops the fix.
+  approval:
+    name: Check Owner Approval
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'accepted' && github.event.sender.type == 'User')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+      APPROVER: ${{ github.event.sender.login }}
+      # Differs from the approver when somebody re-runs an earlier run.
+      STARTED_BY: ${{ github.triggering_actor }}
+    steps:
+      - name: Check that a repository owner approved
+        run: |
+          set -euo pipefail
+          for login in "$APPROVER" "$STARTED_BY"; do
+            if [[ ! "$login" =~ ^[A-Za-z0-9_-]+$ ]]; then
+              echo "::error::'${login}' is not a person's account. Only a repository owner can approve a fix."
+              exit 1
+            fi
+            # `.permission` reports maintain as write, so read the detailed permissions instead.
+            answer=$(gh api "repos/${GH_REPO}/collaborators/${login}/permission")
+            if ! jq -e '.user.type == "User" and
+              (.user.permissions.admin == true or .user.permissions.maintain == true)' \
+              <<<"$answer" > /dev/null; then
+              echo "::error::${login} has no admin or maintain rights here. Only a repository owner can approve a fix."
+              exit 1
+            fi
+          done
+          echo "Issue #${ISSUE_NUMBER} approved by ${APPROVER}."
+
+      # The fix works on this copy, not on the live issue, so text that is added or edited after the
+      # approval never reaches it. With the label, title and body come from the event itself.
+      - name: Save the issue as approved
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = issues ]; then
+            jq '.issue' "$GITHUB_EVENT_PATH" > issue.json
+          else
+            gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" > issue.json
+          fi
+          # Of the comments only the approver's own count, unless somebody else edited them.
+          # shellcheck disable=SC2016 # the $names belong to GraphQL
+          gh api graphql --paginate \
+            -f owner="${GH_REPO%/*}" -f name="${GH_REPO#*/}" -F number="$ISSUE_NUMBER" -f query='
+              query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+                repository(owner: $owner, name: $name) {
+                  issue(number: $number) {
+                    comments(first: 100, after: $endCursor) {
+                      nodes { body lastEditedAt author { __typename login } editor { __typename login } }
+                      pageInfo { hasNextPage endCursor }
+                    }
+                  }
+                }
+              }' --jq '.data.repository.issue.comments.nodes[]' |
+            jq -s --arg approver "$APPROVER" \
+              'def approver: .__typename == "User" and .login == $approver;
+              map(select((.author | approver) and (.lastEditedAt == null or (.editor | approver))))' \
+              > comments.json
+          # HTML comments and invisible characters do not show on the issue page, so the approver
+          # cannot have seen them.
+          jq -r -n --slurpfile issue issue.json --slurpfile comments comments.json '
+            def visible: (. // "")
+              | gsub("<!--.*?(-->|$)"; ""; "s")
+              | gsub("[\\x{00AD}\\x{200B}-\\x{200F}\\x{202A}-\\x{202E}\\x{2060}-\\x{2069}\\x{FEFF}\\x{E0000}-\\x{E007F}]"; "");
+            "# \($issue[0].title | visible)\n",
+            "Opened by \($issue[0].user.login)\n",
+            ($issue[0].body | visible),
+            ($comments[0][] | "\n## Comment by \(.author.login), who approved this issue\n\n\(.body | visible)")
+          ' > approved-issue.md
+          {
+            echo "Issue #${ISSUE_NUMBER} approved by ${APPROVER}. The fix works on this text only:"
+            echo
+            sed 's/^/    /' approved-issue.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand the approved issue to the fix job
+        uses: actions/upload-artifact@v7
+        with:
+          name: approved-issue
+          path: approved-issue.md
+          retention-days: 7
+
   fix-issue:
     name: Fix Issue
+    needs: approval
     concurrency:
-      group: claude-fix-issue-${{ github.event.client_payload.issue_number || github.event.inputs.issue_number }}
+      group: claude-fix-issue-${{ github.event.issue.number || github.event.inputs.issue_number }}
       cancel-in-progress: false
     runs-on: ${{ (!github.event.repository.private || github.event.pull_request.head.repo.fork || (github.event.issue.pull_request && !github.event.repository.private) || !contains(fromJSON('["","OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association || github.event.review.author_association || github.event.issue.author_association || '') || (github.run_attempt == 1 && vars.SELF_HOSTED != 'true')) && 'ubuntu-latest' || fromJSON('["self-hosted","linux","coolify"]') }}
     timeout-minutes: 30
@@ -28,7 +121,7 @@ jobs:
       pull-requests: write
     env:
       GH_REPO: ${{ github.repository }}
-      ISSUE_NUMBER: ${{ github.event.client_payload.issue_number || github.event.inputs.issue_number }}
+      ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
 
     steps:
       - name: Checkout repository
@@ -43,6 +136,11 @@ jobs:
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          # Without these the token has everything the app may do, workflow files and secrets
+          # included. The job's own `permissions:` do not limit an app token.
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
 
       - name: Authenticate gh CLI
         env:
@@ -61,6 +159,12 @@ jobs:
           git config --global user.name "chronova-agent[bot]"
           git config --global user.email "286787224+chronova-agent[bot]@users.noreply.github.com"
 
+      - name: Get the approved issue
+        uses: actions/download-artifact@v8
+        with:
+          name: approved-issue
+          path: /tmp/approved-issue
+
       - name: Fix issue
         id: claude
         uses: anthropics/claude-code-action@v1
@@ -73,11 +177,7 @@ jobs:
           # the app whose token pushes them.
           bot_id: "286787224"
           bot_name: "chronova-agent[bot]"
-          # claude-ci's triage job dispatches this workflow with the app token, so
-          # the actor is chronova-agent[bot] — and the action blocks bot actors by
-          # default, which stops every automated fix before it starts.
-          allowed_bots: "chronova-agent[bot]"
-          prompt: "/fix-issue ${{ github.event.client_payload.issue_number || github.event.inputs.issue_number }}"
+          prompt: "/fix-issue ${{ github.event.issue.number || github.event.inputs.issue_number }}"
           # Model and effort pinned together — see "Run code review" in
           # claude-code-review.yml for why.
           claude_args: |
