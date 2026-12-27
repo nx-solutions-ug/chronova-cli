@@ -69,6 +69,11 @@ jobs:
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          # The job's `permissions:` do not limit an app token; without these it may do
+          # everything the app may, workflow files and secrets included.
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
 
       - name: Authenticate gh CLI
         env:
@@ -349,6 +354,13 @@ jobs:
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          # The job's `permissions:` do not limit an app token; without these it may do
+          # everything the app may, workflow files and secrets included.
+          # `contents: write` is only for resolving review threads: GitHub refuses
+          # `resolveReviewThread` without it.
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
 
       - name: Authenticate gh CLI
         env:
