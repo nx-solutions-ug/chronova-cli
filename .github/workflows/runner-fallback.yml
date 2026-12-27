@@ -1,12 +1,12 @@
 name: Runner fallback
 
-# Linux jobs run on GitHub's hosted runners first. When billing stops those (failed payment, spending
-# limit reached), this re-runs the failed jobs, and a re-run (run_attempt > 1) goes to Coolify's
-# self-hosted runners. The organization variable SELF_HOSTED=true skips the hosted attempt.
-# Fork pull requests, comments on pull requests in public repositories, and issues or comments
-# from outside the organization always stay on hosted runners, so strangers cannot run code on
-# our server. In public repositories every job always stays hosted: public repositories get
-# hosted minutes for free, and the Claude workflows there act on outside content.
+# Linux jobs run on Coolify's self-hosted runners while the organization variable SELF_HOSTED is
+# "true", in public repositories too. SELF_HOSTED is the emergency switch: with any other value a
+# first attempt runs on GitHub's hosted runners, and when billing stops it there (failed payment,
+# spending limit reached), this re-runs the failed jobs; a re-run (run_attempt > 1) goes to Coolify.
+# Fork pull requests, and issues or comments from outside the organization, always stay on hosted
+# runners. So do the Claude workflows of public repositories: they act on outside content, and
+# their payloads cannot always say so. Strangers thus cannot run code on our server.
 on:
   workflow_run:
     workflows:
